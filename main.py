@@ -170,23 +170,15 @@ async def on_ready():
     if not daily_notations.is_running():
         daily_notations.start()
 
-
 @bot.tree.command(
     name="notations",
-    description="Afficher les notations des pays de Jade"
+    description="Tester le bot Jade"
 )
 async def notations(interaction: discord.Interaction):
-
-    # Répondre immédiatement à Discord
-    await interaction.response.defer(ephemeral=True)
-
-    channel = interaction.channel
-
-    if channel is None:
-        await interaction.followup.send(
-            "Impossible de trouver ce salon.",
-            ephemeral=True
-        )
+    await interaction.response.send_message(
+        "✅ Le bot répond correctement !",
+        ephemeral=True
+    )
         return
 
     success = await publish_notations(channel)
