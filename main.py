@@ -179,20 +179,5 @@ async def notations(interaction: discord.Interaction):
         "✅ Le bot répond correctement !",
         ephemeral=True
     )
-        return
-
-    success = await publish_notations(channel)
-
-    if success:
-        await interaction.followup.send(
-            "✅ Le classement a été publié dans ce salon.",
-            ephemeral=True
-        )
-    else:
-        await interaction.followup.send(
-            "⚠️ La récupération a échoué. Consulte les logs Railway.",
-            ephemeral=True
-        )
-
 
 bot.run(TOKEN)
