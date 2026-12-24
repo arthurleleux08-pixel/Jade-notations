@@ -1,5 +1,6 @@
 
 import os
+import re
 import discord
 from discord.ext import commands
 from playwright.async_api import async_playwright
@@ -7,253 +8,155 @@ from playwright.async_api import async_playwright
 TOKEN = os.environ["DISCORD_TOKEN"]
 CHANNEL_ID = int(os.environ["DISCORD_CHANNEL_ID"])
 
-URL = "https://nationsglory.fr/notations/jade"
+URL = "https://ng-tools.fr/notations?serveur=jade"
 
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 
-async def get_notations():
+async def recuperer_notations():
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page(locale="fr-FR")
 
-        page = await browser.new_page()
         await page.goto(
             URL,
             wait_until="domcontentloaded",
             timeout=60000
         )
 
-        await page.wait_for_timeout(5000)
+        await page.wait_for_timeout(4000)
 
-        tables = await page.locator("table").evaluate_all("""
-            tables => tables.map(table => {
-                return Array.from(table.querySelectorAll("tr"))
-                    .map(row =>
-                        Array.from(row.querySelectorAll("th, td"))
-                            .map(cell => cell.innerText.trim())
-                    )
-                    .filter(row => row.length > 0);
-            })
-        """)
-
-        await browser.close()
-
-        if not tables:
-            raise Exception(
-                "Aucun tableau trouvé sur la page officielle."
+        # Charger les pays supplémentaires
+        for _ in range(30):
+            bouton = page.get_by_text(
+                re.compile("Afficher plus"),
+                exact=False
             )
 
-        # On sélectionne le tableau qui contient le plus de lignes.
-        table = max(tables, key=len)
+            if await bouton.count() == 0:
+                break
 
-        if len(table) < 2:
-            raise Exception("Le tableau ne contient pas assez de données.")
+            try:
+                await bouton.last.click(timeout=3000)
+                await page.wait_for_timeout(500)
+            except Exception:
+                break
 
-        return table
+        texte = await page.locator("body").inner_text()
+        await browser.close()
+
+    debut = texte.find("#Pays Total")
+    fin = texte.find("À propos de cette page", debut)
+
+    if debut == -1:
+        raise Exception("Classement introuvable sur NG Tools.")
+
+    classement = texte[debut:fin if fin != -1 else len(texte)]
+
+    # Repérer les rangs, pays et notes dans le texte récupéré
+    motif = re.compile(
+        r"(?<!\d)(\d{1,3})\s*"
+        r"(?:\d{1,3}\s*)?"
+        r"(?:Image)?\s*(?:E\s*)?"
+        r"([A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÿ'’ -]*?)\s+"
+        r"(\d{1,2},\d)"
+        r"(?=[+-]|\s|$)"
+    )
+
+    resultats = []
+
+    for match in motif.finditer(classement):
+        rang, pays, note = match.groups()
+        pays = pays.strip()
+
+        if pays and len(pays) < 60:
+            resultats.append((rang, pays, note))
+
+    # Éviter de publier un résultat incomplet ou mal lu
+    uniques = {}
+    for rang, pays, note in resultats:
+        uniques[(rang, pays)] = note
+
+    if len(uniques) < 10:
+        raise Exception(
+            "Lecture incomplète du classement. "
+            "Consulte les logs Railway."
+        )
+
+    return [
+        (rang, pays, note)
+        for (rang, pays), note in uniques.items()
+    ]
 
 
-def format_notations(rows):
-    lines = ["🏆 **NOTATIONS DE JADE**", ""]
+def creer_messages(resultats):
+    lignes = [
+        "🏆 **NOTATIONS OFFICIELLES — JADE**",
+        "📊 Classement par note totale",
+        ""
+    ]
 
-    for row in rows:
-        clean_row = [
-            cell.replace("`", "'").replace("\n", " ").strip()
-            for cell in row
-        ]
+    for rang, pays, note in resultats:
+        lignes.append(f"**{rang}.** {pays} — **{note}**")
 
-        lines.append(" | ".join(clean_row))
+    messages = []
+    actuel = ""
 
-    return "\n".join(lines)
+    for ligne in lignes:
+        if len(actuel) + len(ligne) + 1 > 1900:
+            messages.append(actuel)
+            actuel = ""
 
+        actuel += ligne + "\n"
 
-async def send_long_message(channel, message):
-    # Discord limite les messages à 2000 caractères.
-    parts = []
-    current = ""
+    if actuel:
+        messages.append(actuel)
 
-    for line in message.split("\n"):
-        if len(current) + len(line) + 1 > 1900:
-            parts.append(current)
-            current = ""
-
-        current += line + "\n"
-
-    if current:
-        parts.append(current)
-
-    for part in parts:
-        await channel.send(part)
+    return messages
 
 
 @bot.event
 async def on_ready():
     print(f"Bot connecté : {bot.user}")
-
     await bot.tree.sync()
     print("Commandes synchronisées !")
 
 
 @bot.tree.command(
     name="notations",
-    description="Publier les notations actuelles de Jade"
+    description="Publier les notations officielles de Jade"
 )
 async def notations(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
 
     try:
-        rows = await get_notations()
-        message = format_notations(rows)
+        resultats = await recuperer_notations()
 
         channel = bot.get_channel(CHANNEL_ID)
 
         if channel is None:
             channel = await bot.fetch_channel(CHANNEL_ID)
 
-        await send_long_message(channel, message)
+        messages = creer_messages(resultats)
+
+        for message in messages:
+            await channel.send(message)
 
         await interaction.followup.send(
-            "✅ Les notations de Jade ont été publiées !",
+            f"✅ Classement envoyé ! {len(resultats)} entrées récupérées.",
             ephemeral=True
         )
 
-    except Exception as error:
-        print(f"Erreur notations : {error}")
+    except Exception as erreur:
+        print(f"ERREUR NOTATIONS : {erreur}")
 
         await interaction.followup.send(
-            f"❌ Impossible de récupérer les notations : {error}",
-            ephemeral=True
-        )
-
-
-bot.run(TOKEN)
-
-import os
-import discord
-from discord.ext import commands
-from playwright.async_api import async_playwright
-
-TOKEN = os.environ["DISCORD_TOKEN"]
-CHANNEL_ID = int(os.environ["DISCORD_CHANNEL_ID"])
-
-URL = "https://nationsglory.fr/notations/jade"
-
-intents = discord.Intents.default()
-bot = commands.Bot(command_prefix="!", intents=intents)
-
-
-async def get_notations():
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-
-        page = await browser.new_page()
-        await page.goto(
-            URL,
-            wait_until="domcontentloaded",
-            timeout=60000
-        )
-
-        await page.wait_for_timeout(5000)
-
-        tables = await page.locator("table").evaluate_all("""
-            tables => tables.map(table => {
-                return Array.from(table.querySelectorAll("tr"))
-                    .map(row =>
-                        Array.from(row.querySelectorAll("th, td"))
-                            .map(cell => cell.innerText.trim())
-                    )
-                    .filter(row => row.length > 0);
-            })
-        """)
-
-        await browser.close()
-
-        if not tables:
-            raise Exception(
-                "Aucun tableau trouvé sur la page officielle."
-            )
-
-        # On sélectionne le tableau qui contient le plus de lignes.
-        table = max(tables, key=len)
-
-        if len(table) < 2:
-            raise Exception("Le tableau ne contient pas assez de données.")
-
-        return table
-
-
-def format_notations(rows):
-    lines = ["🏆 **NOTATIONS DE JADE**", ""]
-
-    for row in rows:
-        clean_row = [
-            cell.replace("`", "'").replace("\n", " ").strip()
-            for cell in row
-        ]
-
-        lines.append(" | ".join(clean_row))
-
-    return "\n".join(lines)
-
-
-async def send_long_message(channel, message):
-    # Discord limite les messages à 2000 caractères.
-    parts = []
-    current = ""
-
-    for line in message.split("\n"):
-        if len(current) + len(line) + 1 > 1900:
-            parts.append(current)
-            current = ""
-
-        current += line + "\n"
-
-    if current:
-        parts.append(current)
-
-    for part in parts:
-        await channel.send(part)
-
-
-@bot.event
-async def on_ready():
-    print(f"Bot connecté : {bot.user}")
-
-    await bot.tree.sync()
-    print("Commandes synchronisées !")
-
-
-@bot.tree.command(
-    name="notations",
-    description="Publier les notations actuelles de Jade"
-)
-async def notations(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-
-    try:
-        rows = await get_notations()
-        message = format_notations(rows)
-
-        channel = bot.get_channel(CHANNEL_ID)
-
-        if channel is None:
-            channel = await bot.fetch_channel(CHANNEL_ID)
-
-        await send_long_message(channel, message)
-
-        await interaction.followup.send(
-            "✅ Les notations de Jade ont été publiées !",
-            ephemeral=True
-        )
-
-    except Exception as error:
-        print(f"Erreur notations : {error}")
-
-        await interaction.followup.send(
-            f"❌ Impossible de récupérer les notations : {error}",
+            f"❌ Erreur : {erreur}",
             ephemeral=True
         )
 
 
 bot.run(TOKEN)
+
  
