@@ -18,7 +18,11 @@ async def recuperer_notations():
         browser = await p.chromium.launch(headless=True)
         page = await browser.new_page()
 
-        await page.goto(URL, wait_until="networkidle", timeout=60000)
+        await page.goto(
+    URL,
+    wait_until="domcontentloaded",
+    timeout=60000
+        )
         await page.wait_for_timeout(5000)
 
         contenu = await page.locator("body").inner_text()
