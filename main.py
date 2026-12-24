@@ -1,12 +1,10 @@
 
 import os
 import re
-import asyncio
 from datetime import time as dtime
 from zoneinfo import ZoneInfo
 
 import discord
-from discord import app_commands
 from discord.ext import commands, tasks
 from playwright.async_api import async_playwright
 
@@ -23,52 +21,97 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 async def get_notations():
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        page = await browser.new_page(locale="fr-FR")
 
         try:
+            page = await browser.new_page(locale="fr-FR")
+
             await page.goto(
                 URL,
                 wait_until="domcontentloaded",
                 timeout=60000
             )
 
-            await page.wait_for_timeout(2000)
+            await page.wait_for_timeout(4000)
 
-            # Charger les pays supplémentaires
-            for _ in range(10):
+            # Essayer de charger les pays supplémentaires
+            for _ in range(20):
                 button = page.get_by_text(
-                    re.compile(r"Afficher plus"),
-                    exact=False
+                    re.compile(r"Afficher plus", re.IGNORECASE)
                 )
 
                 if await button.count() == 0:
                     break
 
-                await button.first.click()
-                await page.wait_for_timeout(700)
+                try:
+                    await button.first.click(timeout=3000)
+                    await page.wait_for_timeout(1000)
+                except Exception:
+                    break
 
             text = await page.locator("body").inner_text()
-            print("TEXTE RÉCUPÉRÉ PAR LE BOT :", text[:5000])
 
-            start = text.find("#Pays Total")
-            end = text.find("À propos de cette page")
+            print("TEXTE NG TOOLS :", text[:5000])
 
-            if start == -1 or end == -1 or end <= start:
+            # Repérer le début du classement
+            match_start = re.search(
+                r"#\s*Pays\s+Total",
+                text,
+                re.IGNORECASE
+            )
+
+            if not match_start:
                 raise RuntimeError(
-                    "Impossible de trouver le classement sur NG Tools."
+                    "Début du classement introuvable. "
+                    "Vérifie les logs Railway."
                 )
 
-            ranking = text[start:end].strip()
+            # Repérer la fin du classement
+            match_end = re.search(
+                r"À propos de cette page",
+                text[match_start.start():],
+                re.IGNORECASE
+            )
 
-            if "Afficher plus" in ranking:
-                raise RuntimeError(
-                    "Le chargement des pays semble incomplet."
-                )
+            if match_end:
+                end = match_start.start() + match_end.start()
+                ranking = text[match_start.start():end].strip()
+            else:
+                ranking = text[match_start.start():].strip()
+
+            if len(ranking) < 100:
+                raise RuntimeError("Classement récupéré trop court.")
 
             return ranking
 
         finally:
             await browser.close()
+
+
+def split_message(message, limit=1900):
+    chunks = []
+    current = ""
+
+    for line in message.splitlines():
+        if len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+
+            for i in range(0, len(line), limit):
+                chunks.append(line[i:i + limit])
+
+            continue
+
+        if len(current) + len(line) + 1 > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current += ("\n" if current else "") + line
+
+    if current:
+        chunks.append(current)
+
+    return chunks
 
 
 async def publish_notations(channel):
@@ -78,36 +121,44 @@ async def publish_notations(channel):
         header = (
             "📊 **NOTATIONS NATIONGLORY — JADE**\n"
             "Voici le classement général des pays :\n"
-            "🔗 https://ng-tools.fr/notations?serveur=jade\n\n"
+            "🔗 " + URL + "\n\n"
         )
 
         message = header + ranking
-
-        # Discord limite les messages à 2000 caractères
-        chunks = [
-            message[i:i + 1900]
-            for i in range(0, len(message), 1900)
-        ]
+        chunks = split_message(message)
 
         for chunk in chunks:
             await channel.send(chunk)
 
+        print("Classement publié avec succès.")
+        return True
+
     except Exception as error:
-        print("Erreur de récupération :", error)
-        await channel.send(
-            "⚠️ Impossible de récupérer les notations Jade. "
-            "La source est peut-être temporairement indisponible."
-        )
+        print("Erreur de récupération :", repr(error))
+
+        try:
+            await channel.send(
+                "⚠️ Impossible de récupérer les notations Jade. "
+                "Consulte les logs Railway."
+            )
+        except Exception as send_error:
+            print("Erreur d'envoi Discord :", repr(send_error))
+
+        return False
 
 
 @tasks.loop(time=dtime(hour=19, minute=0, tzinfo=PARIS))
 async def daily_notations():
-    channel = bot.get_channel(CHANNEL_ID)
+    try:
+        channel = bot.get_channel(CHANNEL_ID)
 
-    if channel is None:
-        channel = await bot.fetch_channel(CHANNEL_ID)
+        if channel is None:
+            channel = await bot.fetch_channel(CHANNEL_ID)
 
-    await publish_notations(channel)
+        await publish_notations(channel)
+
+    except Exception as error:
+        print("Erreur publication automatique :", repr(error))
 
 
 @bot.event
@@ -125,18 +176,31 @@ async def on_ready():
     description="Afficher les notations des pays de Jade"
 )
 async def notations(interaction: discord.Interaction):
-    await interaction.response.send_message(
-        "⏳ Récupération du classement Jade...",
-        ephemeral=True
-    )
+
+    # Répondre immédiatement à Discord
+    await interaction.response.defer(ephemeral=True)
 
     channel = interaction.channel
 
     if channel is None:
+        await interaction.followup.send(
+            "Impossible de trouver ce salon.",
+            ephemeral=True
+        )
         return
 
-    await publish_notations(channel)
+    success = await publish_notations(channel)
+
+    if success:
+        await interaction.followup.send(
+            "✅ Le classement a été publié dans ce salon.",
+            ephemeral=True
+        )
+    else:
+        await interaction.followup.send(
+            "⚠️ La récupération a échoué. Consulte les logs Railway.",
+            ephemeral=True
+        )
 
 
 bot.run(TOKEN)
-
