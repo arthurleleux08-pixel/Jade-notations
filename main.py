@@ -48,6 +48,7 @@ async def get_notations():
                 await page.wait_for_timeout(700)
 
             text = await page.locator("body").inner_text()
+            print("TEXTE RÉCUPÉRÉ PAR LE BOT :", text[:5000])
 
             start = text.find("#Pays Total")
             end = text.find("À propos de cette page")
